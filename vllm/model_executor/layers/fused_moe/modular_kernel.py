@@ -642,7 +642,7 @@ class FusedMoEExperts(ABC):
         if output is None:
             rows = unfinalized.gemm2_permuted
             output = rows.new_empty(
-                (unfinalized.expanded_idx_to_permuted_idx.shape[0], rows.shape[1])
+                (unfinalized.expert_weights.shape[0], rows.shape[-1])
             )
         self.post_gemm2_hook(unfinalized, output)
         return output

@@ -95,7 +95,6 @@ def _post_expert_finalize_loop_kernel(
     WEIGHT_FIRST: tl.constexpr,
     stride_w,
     PER_EXPERT_WEIGHT: tl.constexpr,
-    ROUND_ROUTES: tl.constexpr,
 ):
     t = tl.program_id(0)
     offs = tl.arange(0, BLOCK_H)
@@ -108,8 +107,9 @@ def _post_expert_finalize_loop_kernel(
         local = tl.full((), True, tl.int1)
         if HAS_EXPERT_MAP or PER_EXPERT_WEIGHT:
             slot = tl.load(expert_ids_ptr + t * stride_ids + k)
+            local = slot >= 0
             if HAS_EXPERT_MAP:
-                slot = tl.load(expert_map_ptr + slot, mask=slot >= 0, other=-1)
+                slot = tl.load(expert_map_ptr + slot, mask=local, other=-1)
                 local = slot >= 0
         if PERMUTED:
             row = tl.load(idx_ptr + t * stride_idx + k)
@@ -127,8 +127,6 @@ def _post_expert_finalize_loop_kernel(
         y = x * tl.rsqrt(var + eps)
         if HAS_WEIGHT and not WEIGHT_FIRST:
             y = y * w
-        if ROUND_ROUTES:
-            y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
         tw = tl.load(tw_ptr + t * stride_twt + k).to(tl.float32)
         acc += y * tw
     tl.store(
@@ -148,15 +146,12 @@ def fused_post_expert_finalize(
     topk_ids: torch.Tensor | None = None,
     expert_map: torch.Tensor | None = None,
     permuted_idx: torch.Tensor | None = None,
-    round_routes: bool = False,
 ) -> torch.Tensor:
     """`out[t] = sum_k tw[t, k] * norm(routed[t, k])` written in `out.dtype`.
 
-    Routes with a negative `expert_map` entry or `permuted_idx == -1` were
-    never written and are masked before the read. A 2D `weight` holds one row
-    per local expert slot (`expert_map[topk_ids]`, or `topk_ids` without a
-    map). `round_routes` rounds each normalized route to `out.dtype` before
-    weighting.
+    With a 2D `weight`, each local expert slot has its own norm weight row
+    and negative `topk_ids` are skipped. A negative `expert_map` entry or
+    `permuted_idx == -1` also marks a route to skip.
     """
     per_expert_weight = weight is not None and weight.dim() == 2
     if expert_map is not None or per_expert_weight:
@@ -177,7 +172,7 @@ def fused_post_expert_finalize(
     block_h = triton.next_power_of_2(H)
     assert block_h <= 16384, "row too wide for the single-tile finalize"
     block_k = triton.next_power_of_2(K)
-    tiled = not (per_expert_weight or round_routes) and block_k * block_h <= 65536
+    tiled = not per_expert_weight and block_k * block_h <= 65536
     if tiled:
         kernel = _post_expert_finalize_kernel
         kernel_kwargs = {"BLOCK_K": block_k}
@@ -187,7 +182,6 @@ def fused_post_expert_finalize(
         kernel_kwargs = {
             "stride_w": 0 if weight is None else weight.stride(0),
             "PER_EXPERT_WEIGHT": per_expert_weight,
-            "ROUND_ROUTES": round_routes,
         }
     kernel[(T,)](
         routed,
