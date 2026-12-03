@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
@@ -182,3 +183,47 @@ def test_triton_finalize_masks_remote_experts(
     ).to(output.dtype)
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0.01)
     assert torch.isfinite(output).all()
+
+
+@pytest.mark.parametrize("with_expert_map", [False, True])
+@pytest.mark.parametrize("use_permutation", [False, True])
+def test_finalize_per_expert_keeps_fp32_until_the_sum(
+    with_expert_map: bool, use_permutation: bool
+) -> None:
+    """Two valid routes nearly cancel while remote and padded rows are skipped."""
+    hidden = 256
+    eps = 1e-6
+    routes = torch.full(
+        (1, 4, hidden), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    routes[:, 0] = 1
+    routes[:, 1] = -1
+    weights = torch.full((1, 4), 0.5, device="cuda")
+    scales = torch.ones(2, hidden, device="cuda")
+    scales[0] += 2**-9  # Lost if the normalized route is first rounded to BF16.
+    expert_map = torch.tensor([1, 0, -1], device="cuda") if with_expert_map else None
+    ids = torch.tensor(
+        [[1, 0, 2, -1]] if with_expert_map else [[0, 1, -1, -1]], device="cuda"
+    )
+    output = torch.empty_like(routes[:, 0])
+    permuted_idx = None
+    if use_permutation:
+        routed = route_major_moe_output(routes, weights, ids, expert_map)
+        routes = routed.gemm2_permuted
+        permuted_idx = routed.expanded_idx_to_permuted_idx
+
+    fused_post_expert_finalize(
+        routes,
+        scales,
+        weights,
+        eps,
+        0.0,
+        False,
+        output,
+        topk_ids=ids,
+        expert_map=expert_map,
+        permuted_idx=permuted_idx,
+    )
+
+    expected = (0.5 * (scales[0] - scales[1]) * (1 + eps) ** -0.5).to(output.dtype)
+    torch.testing.assert_close(output, expected.unsqueeze(0))

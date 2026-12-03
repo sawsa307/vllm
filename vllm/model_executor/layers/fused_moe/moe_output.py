@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, init=False)
 class UnfinalizedMoEOutput:
     """Unfinalized output of a MoE kernel.
 
@@ -30,14 +30,46 @@ class UnfinalizedMoEOutput:
     # reads as garbage. These already carry routed_scaling_factor for routing
     # methods that fold it in.
     expert_weights: torch.Tensor
-    # [num_tokens, top_k] int32 permute map; -1 = expert not local to this rank.
-    expanded_idx_to_permuted_idx: torch.Tensor
+    _permuted_idx: torch.Tensor | None
     # Row t * top_k + k holds route (t, k): the permute map is the identity apart
     # from its -1 slots, and the row count is num_tokens * top_k on every rank.
     route_major: bool = False
     # [num_tokens, top_k] global expert ids, for consumers that treat routes
     # per expert. Only set by experts that pass them on.
     topk_ids: torch.Tensor | None = None
+    _route_major_expert_map: torch.Tensor | None = None
+
+    def __init__(
+        self,
+        gemm2_permuted: torch.Tensor,
+        expert_weights: torch.Tensor,
+        expanded_idx_to_permuted_idx: torch.Tensor | None,
+        route_major: bool = False,
+        topk_ids: torch.Tensor | None = None,
+        *,
+        route_major_expert_map: torch.Tensor | None = None,
+    ) -> None:
+        self.gemm2_permuted = gemm2_permuted
+        self.expert_weights = expert_weights
+        self._permuted_idx = expanded_idx_to_permuted_idx
+        self.route_major = route_major
+        self.topk_ids = topk_ids
+        self._route_major_expert_map = route_major_expert_map
+
+    @property
+    def expanded_idx_to_permuted_idx(self) -> torch.Tensor:
+        """Int32 row indices, with -1 for remote and padding routes."""
+        if self._permuted_idx is None:
+            assert self.route_major and self.topk_ids is not None
+            topk_ids = self.topk_ids
+            rows = torch.arange(
+                topk_ids.numel(), dtype=torch.int32, device=self.gemm2_permuted.device
+            ).view(topk_ids.shape)
+            skipped = topk_ids < 0
+            if self._route_major_expert_map is not None:
+                skipped |= self._route_major_expert_map[topk_ids.clamp(min=0)] < 0
+            self._permuted_idx = rows.masked_fill(skipped, -1)
+        return self._permuted_idx
 
 
 def route_major_moe_output(
@@ -46,22 +78,15 @@ def route_major_moe_output(
     topk_ids: torch.Tensor,
     expert_map: torch.Tensor | None,
 ) -> UnfinalizedMoEOutput:
-    """Wrap one-row-per-route GEMM2 output; remote and padding routes
-    (`topk_ids < 0`) map to `-1`."""
+    """Wrap one-row-per-route GEMM2 output without allocating a row map."""
     num_tokens, top_k = topk_ids.shape
-    permuted_idx = torch.arange(
-        num_tokens * top_k, dtype=torch.int32, device=routes.device
-    ).view(num_tokens, top_k)
-    skipped = topk_ids < 0
-    if expert_map is not None:
-        skipped |= expert_map[topk_ids.clamp(min=0)] < 0
-    permuted_idx = permuted_idx.masked_fill(skipped, -1)
     return UnfinalizedMoEOutput(
         gemm2_permuted=routes.view(num_tokens * top_k, routes.shape[-1]),
         expert_weights=topk_weights,
-        expanded_idx_to_permuted_idx=permuted_idx,
+        expanded_idx_to_permuted_idx=None,
         route_major=True,
         topk_ids=topk_ids,
+        route_major_expert_map=expert_map,
     )
 
 

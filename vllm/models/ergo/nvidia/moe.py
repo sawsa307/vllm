@@ -256,8 +256,14 @@ class ErgoMoE(nn.Module):
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
     ) -> None:
         routed_experts = self.experts.routed_experts
+        routed = unfinalized.gemm2_permuted
+        permuted_idx = None
+        if unfinalized.route_major:
+            routed = routed.view(*unfinalized.expert_weights.shape, routed.shape[-1])
+        else:
+            permuted_idx = unfinalized.expanded_idx_to_permuted_idx
         fused_post_expert_finalize(
-            unfinalized.gemm2_permuted,
+            routed,
             routed_experts.expert_output_norm_scale,
             unfinalized.expert_weights,
             self.eps,
@@ -266,8 +272,7 @@ class ErgoMoE(nn.Module):
             output,
             topk_ids=unfinalized.topk_ids,
             expert_map=routed_experts.expert_map,
-            permuted_idx=unfinalized.expanded_idx_to_permuted_idx,
-            round_routes=True,
+            permuted_idx=permuted_idx,
         )
 
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
