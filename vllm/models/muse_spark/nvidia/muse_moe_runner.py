@@ -85,6 +85,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticChannelSym,
 )
 from vllm.model_executor.utils import refill_derived, replace_parameter
+from vllm.models.common.ops.mnnvl_fusions import (
+    maybe_create_moe_finalize_all_reduce,
+    tp_group_spans_nodes,
+)
 from vllm.models.muse_spark.common.moe import (  # noqa: F401 re-exported
     MuseSparkConsolidatedRoutedExperts,
     MuseSparkRouter,
@@ -96,10 +100,6 @@ from vllm.models.muse_spark.common.moe import (
 from vllm.models.muse_spark.nvidia.ops.cute_dsl.moe_finalize_rmsnorm import (
     moe_finalize_with_rmsnorm,
     supports_moe_finalize,
-)
-from vllm.models.muse_spark.nvidia.ops.mnnvl_fusions import (
-    maybe_create_moe_finalize_all_reduce,
-    tp_group_spans_nodes,
 )
 from vllm.platforms import current_platform
 

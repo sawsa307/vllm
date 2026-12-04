@@ -6,12 +6,15 @@ The residual stream stays in fp32 and is rounded to the model dtype only at
 projection inputs. Module names follow the checkpoint.
 """
 
-from collections.abc import Iterable
+import functools
+from collections.abc import Callable, Iterable
 
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -24,6 +27,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsEagle3,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.models.common.ops.mnnvl_fusions import maybe_create_all_reduce_dual_norm
 from vllm.sequence import IntermediateTensors
 
 from ..configs import ErgoConfig
@@ -31,6 +35,9 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import residual_norm
+
+# Decode batches fuse `wo`'s all-reduce into the attention -> FFN boundary.
+_FUSED_ALL_REDUCE_MAX_TOKENS = 48
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -74,6 +81,17 @@ class ErgoDecoderLayer(nn.Module):
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
+        # Set by `ErgoModel` when `wo` leaves its all-reduce to the boundary.
+        self.fused_all_reduce: Callable | None = None
+        self.attention_branch_scale: torch.Tensor | None = None
+
+    def process_weights_after_loading(self) -> None:
+        if self.fused_all_reduce is not None:
+            # The fused boundary has no post-norm weight; fold it in here.
+            self.attention_branch_scale = (
+                self.post_attention_residual.branch_coefficient
+                * self.post_attention_norm.weight
+            )
 
     def forward(
         self,
@@ -84,15 +102,31 @@ class ErgoDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head)."""
-        residual, ffn_input = residual_norm(
-            self.attention(positions, attention_input),
-            residual,
-            self.post_attention_norm.weight,
-            self.post_attention_residual.branch_coefficient,
-            self.post_attention_residual.residual_coefficient,
-            self.ffn_norm.weight,
-            self.post_attention_norm.variance_epsilon,
-        )
+        attention_output = self.attention(positions, attention_input)
+        fused_all_reduce = self.fused_all_reduce
+        if (
+            fused_all_reduce is not None
+            and attention_output.shape[0] <= _FUSED_ALL_REDUCE_MAX_TOKENS
+        ):
+            ffn_input, residual = fused_all_reduce(
+                attention_output,
+                residual,
+                self.post_attention_residual.residual_coefficient,
+                self.attention_branch_scale,
+                self.ffn_norm.weight,
+            )
+        else:
+            if fused_all_reduce is not None:
+                attention_output = tensor_model_parallel_all_reduce(attention_output)
+            residual, ffn_input = residual_norm(
+                attention_output,
+                residual,
+                self.post_attention_norm.weight,
+                self.post_attention_residual.branch_coefficient,
+                self.post_attention_residual.residual_coefficient,
+                self.ffn_norm.weight,
+                self.post_attention_norm.variance_epsilon,
+            )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
             ffn_output, shared = self.feed_forward(ffn_input)
@@ -137,6 +171,37 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
+        self._configure_fused_all_reduce()
+
+    def _configure_fused_all_reduce(self) -> None:
+        """Fuse each `wo` all-reduce into the attention -> FFN boundary."""
+        if envs.VLLM_BATCH_INVARIANT or self.dtype != torch.bfloat16:
+            return
+        op = maybe_create_all_reduce_dual_norm(
+            self.config.hidden_size, _FUSED_ALL_REDUCE_MAX_TOKENS
+        )
+        if op is None:
+            return
+        from vllm.models.common.ops.all_reduce_dual_norm import DualNormConstants
+
+        eps = self.config.rms_norm_eps
+        constants = DualNormConstants(
+            post_eps=eps,
+            next_eps=eps,
+            post_gain_center=0.0,
+            next_gain_center=0.0,
+            has_post_weight=False,
+            has_router=False,
+            fp32_weights=True,
+        )
+        # Compile ahead of CUDA graph capture.
+        op.compiled(constants)
+        fused = functools.partial(
+            op, constants=constants, post_weight=None, router_output=None
+        )
+        for layer in self.layers:
+            layer.attention.wo.reduce_results = False
+            layer.fused_all_reduce = fused
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

@@ -85,6 +85,12 @@ from vllm.model_executor.models.utils import (
     extract_layer_index,
     sequence_parallel_chunk,
 )
+from vllm.models.common.ops.mnnvl_fusions import (
+    maybe_create_all_gather_dual_norm,
+    maybe_create_all_gather_norm_quant,
+    maybe_create_all_reduce_dual_norm,
+    tp_group_spans_nodes,
+)
 from vllm.models.common.ops.sequence_parallel import (
     can_sp_all_gather_matmul,
     is_sequence_parallel_active,
@@ -127,12 +133,6 @@ from vllm.models.muse_spark.nvidia.muse_moe_runner import (
 from vllm.models.muse_spark.nvidia.ops.cute_dsl.qk_norm import (
     qk_norm,
     supports_qk_norm,
-)
-from vllm.models.muse_spark.nvidia.ops.mnnvl_fusions import (
-    maybe_create_all_gather_dual_norm,
-    maybe_create_all_gather_norm_quant,
-    maybe_create_all_reduce_dual_norm,
-    tp_group_spans_nodes,
 )
 from vllm.models.muse_spark.nvidia.ops.prepare_megamoe_nvfp4 import (
     _norm_quant_megamoe_nvfp4_kernel,
@@ -1676,7 +1676,7 @@ class MuseSparkDecoderLayer(nn.Module):
         )
 
     def _attn_boundary_constants(self, has_router: bool) -> Any:
-        from vllm.models.muse_spark.nvidia.ops.all_reduce_dual_norm import (
+        from vllm.models.common.ops.all_reduce_dual_norm import (
             DualNormConstants,
         )
 

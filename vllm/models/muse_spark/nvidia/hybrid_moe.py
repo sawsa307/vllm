@@ -11,10 +11,10 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     UnfinalizedMoEOutput,
     convert_flashinfer_moe_output,
 )
-from vllm.models.muse_spark.nvidia.mega_moe import MuseSparkMegaMoEExperts
-from vllm.models.muse_spark.nvidia.ops.mnnvl_fusions import (
+from vllm.models.common.ops.mnnvl_fusions import (
     maybe_create_moe_finalize_all_reduce,
 )
+from vllm.models.muse_spark.nvidia.mega_moe import MuseSparkMegaMoEExperts
 from vllm.models.muse_spark.nvidia.ops.prepare_trtllm_nvfp4 import (
     norm_quant_trtllm_nvfp4,
 )

@@ -488,11 +488,11 @@ vllm/models/muse_spark/amd/dspark.py:unused-variable:EntryClass
 vllm/models/muse_spark/common/audio.py:unused-attribute:AutoEncoder.latent_channels
 vllm/models/muse_spark/common/moe.py:unused-attribute:MuseSparkRouter._precomputed_routes
 vllm/models/muse_spark/nvidia/dspark.py:unused-variable:EntryClass
-vllm/models/muse_spark/nvidia/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm._collectives
-vllm/models/muse_spark/nvidia/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm._mailbox_multicast
-vllm/models/muse_spark/nvidia/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm._publisher
-vllm/models/muse_spark/nvidia/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm.hidden_local
-vllm/models/muse_spark/nvidia/ops/all_reduce_dual_norm.py:unused-method:AllReduceDualNorm.fits
+vllm/models/common/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm._collectives
+vllm/models/common/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm._mailbox_multicast
+vllm/models/common/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm._publisher
+vllm/models/common/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm.hidden_local
+vllm/models/common/ops/all_reduce_dual_norm.py:unused-method:AllReduceDualNorm.fits
 vllm/models/qwen4_exp/nvidia/ngram_embedding.py:unused-attribute:Qwen4ExpPLEPoolEmbedding.num_org_embeddings_per_partition
 vllm/models/step5/nvidia/model.py:unused-attribute:Step5Attention.ssmax_s
 vllm/multimodal/parse.py:unused-attribute:DictEmbeddingItems.fields_config
