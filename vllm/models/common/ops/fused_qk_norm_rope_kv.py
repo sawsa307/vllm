@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Muse-Spark QK-norm + RoPE + KV-cache insert as one launch.
+"""Per-head QK RMSNorm + GPT-J RoPE + KV-cache insert as one launch.
 
-Not a custom op since `MuseSparkModel` is `@ignore_torch_compile`;
-re-enabling compile requires hiding the forward-context lookup from dynamo.
+Not a custom op: its callers (Muse Spark, Ergo) run without torch.compile;
+compiling them requires hiding the forward-context lookup from dynamo.
 """
 
 from typing import Any
@@ -48,8 +48,14 @@ def fused_qk_norm_rope_kv_insert(
     head_dim: int,
     rotary_dim: int,
     eps: float,
+    q_norm_weight: torch.Tensor | None = None,
+    k_norm_weight: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Norm/rotate and insert KV; return FP8 Q when all attention tokens use it."""
+    """Norm/rotate and insert KV; return FP8 Q when all attention tokens use it.
+
+    The norm is weightless unless fp32 `q_norm_weight` and `k_norm_weight`
+    are given.
+    """
     metadata, attn_layer, kv_cache, slot_mapping = get_attention_context(layer_name)
 
     q_fp8 = None
@@ -105,6 +111,8 @@ def fused_qk_norm_rope_kv_insert(
         rotary_dim=rotary_dim,
         q_fp8_out=q_fp8,
         q_scale=attn_layer._q_scale if q_fp8 is not None else None,
+        q_norm_weight=q_norm_weight,
+        k_norm_weight=k_norm_weight,
         **insert_kwargs,
     )
     return q_fp8

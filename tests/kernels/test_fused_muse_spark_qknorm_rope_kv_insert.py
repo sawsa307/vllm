@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import vllm._custom_ops as ops
-import vllm.models.muse_spark.common.ops.fused_qk_norm_rope_kv as fused_ops
+import vllm.models.common.ops.fused_qk_norm_rope_kv as fused_ops
 from vllm.platforms import current_platform
 
 HEAD_DIM = 64
@@ -241,6 +241,87 @@ def test_kv_insert(num_tokens, nq, nkv, kv_cache_dtype, use_rope):
         torch.testing.assert_close(kv_cache, expected, rtol=0, atol=0)
     else:
         assert_fp8_cache_close(kv_cache, expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="fused_qk_norm_rope")
+@pytest.mark.parametrize("use_rope", [True, False], ids=["rope", "nope"])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_weighted_norm_matches_fused_qk_norm_rope(use_rope, kv_cache_dtype):
+    """With norm weights the op replaces `fused_qk_norm_rope` followed by
+    `reshape_and_cache_flash` (Ergo, head_dim 128, TP4 heads); only the norm's
+    summation order differs."""
+    torch.manual_seed(3)
+    num_tokens, nq, nkv, head_dim, block_size, eps = 333, 16, 2, 128, 16, 1e-6
+    qsz, kvsz = nq * head_dim, nkv * head_dim
+    qkv = torch.randn(num_tokens, qsz + 2 * kvsz, device="cuda", dtype=torch.bfloat16)
+    reference = qkv.clone()
+    q_weight, k_weight = (
+        torch.rand(head_dim, device="cuda", dtype=torch.float32) + 0.5 for _ in range(2)
+    )
+    positions = torch.randint(0, 4096, (num_tokens,), device="cuda")
+    cos_sin = make_cos_sin_cache(4096, head_dim, 10_000.0, "cuda") if use_rope else None
+    num_blocks = (num_tokens + block_size - 1) // block_size + 1
+    storage = torch.uint8 if kv_cache_dtype == "fp8" else torch.bfloat16
+    cache = torch.zeros(
+        num_blocks, nkv, block_size, 2 * head_dim, dtype=storage, device="cuda"
+    )
+    expected_cache = torch.zeros_like(cache)
+    slots = torch.randperm(num_blocks * block_size, device="cuda")[:num_tokens]
+    slots[::5] = -1
+    k_scale = torch.tensor(0.37, device="cuda")
+    v_scale = torch.tensor(1.83, device="cuda")
+    fp8 = kv_cache_dtype == "fp8"
+
+    ops.fused_muse_spark_qknorm_rope_kv_insert(
+        qkv,
+        positions,
+        nq,
+        nkv,
+        head_dim,
+        eps,
+        cos_sin_cache=cos_sin,
+        rotary_dim=head_dim if use_rope else 0,
+        slot_mapping=slots,
+        kv_cache=cache,
+        block_size=block_size,
+        kv_cache_dtype=kv_cache_dtype,
+        k_scale=k_scale if fp8 else None,
+        v_scale=v_scale if fp8 else None,
+        q_norm_weight=q_weight,
+        k_norm_weight=k_weight,
+    )
+    ops.fused_qk_norm_rope(
+        reference,
+        nq,
+        nkv,
+        nkv,
+        head_dim,
+        eps,
+        q_weight,
+        k_weight,
+        cos_sin,
+        False,
+        positions if use_rope else None,
+    )
+    _, ref_k, ref_v = reference.split([qsz, kvsz, kvsz], dim=-1)
+    exp_k, exp_v = expected_cache.transpose(1, 2).split(head_dim, dim=-1)
+    ops.reshape_and_cache_flash(
+        ref_k.reshape(num_tokens, nkv, head_dim),
+        ref_v.reshape(num_tokens, nkv, head_dim),
+        exp_k,
+        exp_v,
+        slots,
+        kv_cache_dtype,
+        k_scale,
+        v_scale,
+    )
+
+    # Within one bf16 ulp; V and the cache of an unplaced token are untouched.
+    torch.testing.assert_close(qkv, reference, rtol=2**-7, atol=1e-6)
+    if fp8:
+        assert_fp8_cache_close(cache, expected_cache)
+    else:
+        torch.testing.assert_close(cache, expected_cache, rtol=2**-7, atol=1e-6)
 
 
 # The fused Q output requires E4M3FN; scaled_fp8_quant uses the platform dtype.

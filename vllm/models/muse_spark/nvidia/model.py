@@ -85,6 +85,10 @@ from vllm.model_executor.models.utils import (
     extract_layer_index,
     sequence_parallel_chunk,
 )
+from vllm.models.common.ops.fused_qk_norm_rope_kv import (
+    fused_qk_norm_rope_kv_insert,
+    supports_fused_kv_insert,
+)
 from vllm.models.common.ops.sequence_parallel import (
     can_sp_all_gather_matmul,
     is_sequence_parallel_active,
@@ -104,10 +108,6 @@ from vllm.models.muse_spark.common.layers import (  # noqa: F401 re-exported
     calculate_gain_center,
     materialize_residual_path_constants,
     norm_then_gated_residual,
-)
-from vllm.models.muse_spark.common.ops.fused_qk_norm_rope_kv import (
-    fused_qk_norm_rope_kv_insert,
-    supports_fused_kv_insert,
 )
 from vllm.models.muse_spark.common.ops.fused_rmsnorm import (
     fused_norm_residual_norm_fwd,

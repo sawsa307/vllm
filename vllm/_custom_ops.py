@@ -2781,11 +2781,15 @@ def fused_muse_spark_qknorm_rope_kv_insert(
     v_scale: torch.Tensor | None = None,
     q_fp8_out: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
+    q_norm_weight: torch.Tensor | None = None,
+    k_norm_weight: torch.Tensor | None = None,
 ) -> None:
-    """In-place weightless QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
+    """In-place QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
 
-    When `kv_cache` is given, the caller must skip the attention layer's own KV write.
-    With `q_fp8_out`, write scaled E4M3 Q there instead of rewriting Q in `qkv`.
+    The norm is weightless unless fp32 `[head_dim]` `q_norm_weight` and
+    `k_norm_weight` are given. When `kv_cache` is given, the caller must skip
+    the attention layer's own KV write. With `q_fp8_out`, write scaled E4M3 Q
+    there instead of rewriting Q in `qkv`.
     """
     torch.ops._C.fused_muse_spark_qknorm_rope_kv_insert(
         qkv,
@@ -2804,6 +2808,8 @@ def fused_muse_spark_qknorm_rope_kv_insert(
         v_scale,
         q_fp8_out,
         q_scale,
+        q_norm_weight,
+        k_norm_weight,
     )
 
 

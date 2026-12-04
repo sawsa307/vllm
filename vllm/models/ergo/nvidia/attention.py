@@ -16,6 +16,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.fused_qk_norm_rope_kv import (
+    fused_qk_norm_rope_kv_insert,
+    supports_fused_kv_insert,
+)
 
 from ..configs import ErgoConfig
 
@@ -84,10 +88,34 @@ class ErgoAttention(nn.Module):
             else None,
             prefix=f"{prefix}.attn",
         )
+        # QK-norm, RoPE and the KV-cache write in one kernel.
+        self.fused_kv_insert = (
+            config.head_dim in (64, 128, 256)
+            and torch.get_default_dtype() in (torch.bfloat16, torch.float16)
+            and supports_fused_kv_insert(self.attn)
+        )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
         rope = self.rotary_emb
+        if self.fused_kv_insert:
+            q_fp8 = fused_qk_norm_rope_kv_insert(
+                qkv,
+                positions,
+                None if rope is None else rope.cos_sin_cache,
+                self.attn.layer_name,
+                self.wqkv.num_heads,
+                self.wqkv.num_kv_heads,
+                self.head_dim,
+                0 if rope is None else rope.rotary_dim,
+                self.eps,
+                q_norm_weight=self.q_norm.weight,
+                k_norm_weight=self.k_norm.weight,
+            )
+            q = qkv[:, : self.q_size] if q_fp8 is None else q_fp8
+            # k and v are already in the cache.
+            output, _ = self.wo(self.attn(q, None, None, output_dtype=qkv.dtype))
+            return output
         ops.fused_qk_norm_rope(
             qkv,
             self.wqkv.num_heads,

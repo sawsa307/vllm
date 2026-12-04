@@ -3,7 +3,7 @@
 
 import torch
 
-from vllm.models.muse_spark.common.ops.fused_qk_norm_rope_kv import (
+from vllm.models.common.ops.fused_qk_norm_rope_kv import (
     fused_qk_norm_rope_kv_insert,
 )
 from vllm.platforms import current_platform

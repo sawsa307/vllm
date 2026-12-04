@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  *
- * Fused Muse Spark attention pre-processing: weightless QK RMSNorm, GPT-J
+ * Fused Muse Spark attention pre-processing: QK RMSNorm (weightless, or with
+ * fp32 per-head-dim ``q_norm_weight`` / ``k_norm_weight``), GPT-J
  * interleaved RoPE (skipped on NoPE layers, ``cos_sin_cache == None``) and
  * the K/V insert of ``reshape_and_cache_flash``, over ``[q | k | v | o_gate]``
  * rows.
@@ -253,6 +254,8 @@ __launch_bounds__(256, 6) void fusedMuseSparkQKNormRopeKVInsertKernel(
     float const* __restrict__ v_scale,         // [1] or nullptr
     uint8_t* __restrict__ q_fp8_out,           // [N, nq * HEAD_DIM] or nullptr
     float const* __restrict__ q_scale,         // [1] or nullptr
+    float const* __restrict__ q_norm_weight,   // [HEAD_DIM] fp32 or nullptr
+    float const* __restrict__ k_norm_weight,   // [HEAD_DIM] fp32 or nullptr
     float const eps, int const rotary_dim, int const num_tokens, int const nq,
     int const nkv, FastDiv const chunks_div, int64_t const qkv_stride,
     FastDiv const block_div, int64_t const kv_s_block, int64_t const kv_s_head,
@@ -290,6 +293,30 @@ __launch_bounds__(256, 6) void fusedMuseSparkQKNormRopeKVInsertKernel(
     unsigned const group_shift =
         (threadIdx.x & (kWarpSize - 1)) & ~static_cast<unsigned>(kLanes - 1);
     WarpMask const group_mask = kGroupBits << group_shift;
+
+    // The lane's norm weights; 1.0 without weights, which leaves the product
+    // bitwise unchanged. Weights are never written by a predecessor, so they
+    // load before the PDL wait.
+    float q_w[kElems], k_w[kElems];
+#pragma unroll
+    for (int i = 0; i < kElems; i++) q_w[i] = k_w[i] = 1.0f;
+    if (q_norm_weight != nullptr && active) {
+#pragma unroll
+      for (int i = 0; i < kElems; i += 4) {
+        float4 const q4 = VLLM_LDG(
+            reinterpret_cast<float4 const*>(q_norm_weight + dimBase + i));
+        float4 const k4 = VLLM_LDG(
+            reinterpret_cast<float4 const*>(k_norm_weight + dimBase + i));
+        q_w[i] = q4.x;
+        q_w[i + 1] = q4.y;
+        q_w[i + 2] = q4.z;
+        q_w[i + 3] = q4.w;
+        k_w[i] = k4.x;
+        k_w[i + 1] = k4.y;
+        k_w[i + 2] = k4.z;
+        k_w[i + 3] = k4.w;
+      }
+    }
 
     // PDL: wait for the qkv-projection GEMM that produces `qkv`. No-op when
     // PDL is not enabled on the launch.
@@ -370,7 +397,9 @@ __launch_bounds__(256, 6) void fusedMuseSparkQKNormRopeKVInsertKernel(
         float const rms_rcp =
             rsqrtf(sumsq / static_cast<float>(HEAD_DIM) + eps);
 #pragma unroll
-        for (int i = 0; i < kElems; i++) elems[i] *= rms_rcp;
+        for (int i = 0; i < kElems; i++) {
+          elems[i] *= rms_rcp * (isK ? k_w[i] : q_w[i]);
+        }
 
         if constexpr (kDoRope) {
           if (laneRotates) {
@@ -425,10 +454,11 @@ void launchFusedMuseSparkTyped(
     scalar_t* qkv, rope_t const* cos_sin_cache, int64_t const* positions,
     int64_t const* slot_mapping, cache_t* kv_cache, float const* k_scale,
     float const* v_scale, uint8_t* q_fp8_out, float const* q_scale,
-    float const eps, int const rotary_dim, int const num_tokens, int const nq,
-    int const nkv, int64_t const qkv_stride, int const block_size,
-    int64_t const kv_s_block, int64_t const kv_s_head, int64_t const kv_s_token,
-    bool const do_rope, bool const insert_kv, cudaStream_t stream) {
+    float const* q_norm_weight, float const* k_norm_weight, float const eps,
+    int const rotary_dim, int const num_tokens, int const nq, int const nkv,
+    int64_t const qkv_stride, int const block_size, int64_t const kv_s_block,
+    int64_t const kv_s_head, int64_t const kv_s_token, bool const do_rope,
+    bool const insert_kv, cudaStream_t stream) {
   FastDiv const block_div = makeFastDiv(block_size);
   constexpr int kElems = kBytesPerLane / sizeof(scalar_t);
   constexpr int kLanes = HEAD_DIM / kElems;
@@ -458,15 +488,16 @@ void launchFusedMuseSparkTyped(
   config.attrs = attrs;
   config.numAttrs = (sm_version >= 90) ? 1 : 0;
 
-  #define LAUNCH_MUSE(DO_ROPE, INSERT)                                         \
-    cudaLaunchKernelEx(&config,                                                \
-                       fusedMuseSparkQKNormRopeKVInsertKernel<                 \
-                           scalar_t, cache_t, kv_dt, rope_t, HEAD_DIM,         \
-                           HEADS_PER_GROUP, DO_ROPE, INSERT>,                  \
-                       qkv, cos_sin_cache, positions, slot_mapping, kv_cache,  \
-                       k_scale, v_scale, q_fp8_out, q_scale, eps, rotary_dim,  \
-                       num_tokens, nq, nkv, chunks_div, qkv_stride, block_div, \
-                       kv_s_block, kv_s_head, kv_s_token)
+  #define LAUNCH_MUSE(DO_ROPE, INSERT)                                        \
+    cudaLaunchKernelEx(&config,                                               \
+                       fusedMuseSparkQKNormRopeKVInsertKernel<                \
+                           scalar_t, cache_t, kv_dt, rope_t, HEAD_DIM,        \
+                           HEADS_PER_GROUP, DO_ROPE, INSERT>,                 \
+                       qkv, cos_sin_cache, positions, slot_mapping, kv_cache, \
+                       k_scale, v_scale, q_fp8_out, q_scale, q_norm_weight,   \
+                       k_norm_weight, eps, rotary_dim, num_tokens, nq, nkv,   \
+                       chunks_div, qkv_stride, block_div, kv_s_block,         \
+                       kv_s_head, kv_s_token)
 #else
   // clang-format off
   #define LAUNCH_MUSE(DO_ROPE, INSERT)                                        \
@@ -474,8 +505,9 @@ void launchFusedMuseSparkTyped(
         scalar_t, cache_t, kv_dt, rope_t, HEAD_DIM, HEADS_PER_GROUP, DO_ROPE, \
         INSERT><<<grid, kBlockSize, 0, stream>>>(                             \
         qkv, cos_sin_cache, positions, slot_mapping, kv_cache, k_scale,       \
-        v_scale, q_fp8_out, q_scale, eps, rotary_dim, num_tokens, nq, nkv,    \
-        chunks_div, qkv_stride, block_div, kv_s_block, kv_s_head, kv_s_token)
+        v_scale, q_fp8_out, q_scale, q_norm_weight, k_norm_weight, eps,       \
+        rotary_dim, num_tokens, nq, nkv, chunks_div, qkv_stride, block_div,   \
+        kv_s_block, kv_s_head, kv_s_token)
   // clang-format on
 #endif
 
@@ -497,17 +529,16 @@ void launchFusedMuseSparkTyped(
 
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt,
           int HEAD_DIM>
-void launchFusedMuseSpark(scalar_t* qkv, void const* cos_sin_cache,
-                          bool const rope_is_fp32, int64_t const* positions,
-                          int64_t const* slot_mapping, cache_t* kv_cache,
-                          float const* k_scale, float const* v_scale,
-                          uint8_t* q_fp8_out, float const* q_scale,
-                          float const eps, int const rotary_dim,
-                          int const num_tokens, int const nq, int const nkv,
-                          int64_t const qkv_stride, int const block_size,
-                          int64_t const kv_s_block, int64_t const kv_s_head,
-                          int64_t const kv_s_token, bool const do_rope,
-                          bool const insert_kv, cudaStream_t stream) {
+void launchFusedMuseSpark(
+    scalar_t* qkv, void const* cos_sin_cache, bool const rope_is_fp32,
+    int64_t const* positions, int64_t const* slot_mapping, cache_t* kv_cache,
+    float const* k_scale, float const* v_scale, uint8_t* q_fp8_out,
+    float const* q_scale, float const* q_norm_weight,
+    float const* k_norm_weight, float const eps, int const rotary_dim,
+    int const num_tokens, int const nq, int const nkv, int64_t const qkv_stride,
+    int const block_size, int64_t const kv_s_block, int64_t const kv_s_head,
+    int64_t const kv_s_token, bool const do_rope, bool const insert_kv,
+    cudaStream_t stream) {
   // The group width must divide the slot count. Widen only while the grid
   // still covers a full wave; decode-sized batches keep the narrow schedule.
   int const slots_per_token = nq + nkv + (insert_kv ? nkv : 0);
@@ -547,12 +578,13 @@ void launchFusedMuseSpark(scalar_t* qkv, void const* cos_sin_cache,
     }
   }
 
-#define DISPATCH_ARGS(RT, HD, HPG)                                         \
-  launchFusedMuseSparkTyped<scalar_t, cache_t, kv_dt, RT, HD, HPG>(        \
-      qkv, reinterpret_cast<RT const*>(cos_sin_cache), positions,          \
-      slot_mapping, kv_cache, k_scale, v_scale, q_fp8_out, q_scale, eps,   \
-      rotary_dim, num_tokens, nq, nkv, qkv_stride, block_size, kv_s_block, \
-      kv_s_head, kv_s_token, do_rope, insert_kv, stream)
+#define DISPATCH_ARGS(RT, HD, HPG)                                        \
+  launchFusedMuseSparkTyped<scalar_t, cache_t, kv_dt, RT, HD, HPG>(       \
+      qkv, reinterpret_cast<RT const*>(cos_sin_cache), positions,         \
+      slot_mapping, kv_cache, k_scale, v_scale, q_fp8_out, q_scale,       \
+      q_norm_weight, k_norm_weight, eps, rotary_dim, num_tokens, nq, nkv, \
+      qkv_stride, block_size, kv_s_block, kv_s_head, kv_s_token, do_rope, \
+      insert_kv, stream)
 
 #define DISPATCH_HPG(RT, HD)    \
   switch (heads_per_group) {    \
@@ -600,6 +632,12 @@ void launchFusedMuseSpark(scalar_t* qkv, void const* cos_sin_cache,
                    : nullptr,                                                  \
       q_fp8_out ? reinterpret_cast<uint8_t*>(q_fp8_out->data_ptr()) : nullptr, \
       q_scale ? reinterpret_cast<float const*>(q_scale->data_ptr()) : nullptr, \
+      q_norm_weight                                                            \
+          ? reinterpret_cast<float const*>(q_norm_weight->data_ptr())          \
+          : nullptr,                                                           \
+      k_norm_weight                                                            \
+          ? reinterpret_cast<float const*>(k_norm_weight->data_ptr())          \
+          : nullptr,                                                           \
       static_cast<float>(eps), static_cast<int>(rotary_dim), num_tokens, nq,   \
       nkv, qkv_stride, static_cast<int>(block_size), kv_s_block,               \
       kv_s_head, kv_s_token, do_rope, insert_kv, stream)
@@ -653,6 +691,20 @@ void fused_muse_spark_qknorm_rope_kv_insert_typed(VLLM_MUSE_SPARK_ENTRY_SIG) {
 
   STD_TORCH_CHECK(hd == 64 || hd == 128 || hd == 256,
                   "head_dim must be 64, 128 or 256");
+  STD_TORCH_CHECK(q_norm_weight.has_value() == k_norm_weight.has_value(),
+                  "q_norm_weight and k_norm_weight must be provided together");
+  for (auto const* w : {&q_norm_weight, &k_norm_weight}) {
+    if (!w->has_value()) continue;
+    auto const& t = **w;
+    // A lane loads its 8 weights as two float4s.
+    STD_TORCH_CHECK(
+        t.is_cuda() && t.get_device_index() == qkv.get_device_index() &&
+            t.scalar_type() == torch::headeronly::ScalarType::Float &&
+            t.is_contiguous() && t.numel() == hd &&
+            reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
+        "q_norm_weight and k_norm_weight must be 16-byte aligned contiguous "
+        "fp32 [head_dim] tensors on the qkv device");
+  }
   STD_TORCH_CHECK(qkv.size(1) >= static_cast<int64_t>(nq + 2 * nkv) * hd,
                   "qkv row must hold at least [q|k|v]");
   // A lane moves 16 bytes, so every row start and every head start must land
