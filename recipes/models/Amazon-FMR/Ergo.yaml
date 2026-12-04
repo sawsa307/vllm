@@ -50,7 +50,7 @@ features:
     args: ["--reasoning-parser", "ergo"]
   spec_decoding:
     description: "DSpark speculative decoding with the released draft Amazon-FMR/Ergo-dspark: 8 draft tokens per step, sampled drafts (probabilistic) verified with lossless block verification. The draft's sliding-window KV gets its own block pool (`--draft-kv-pool`)."
-    # Fixed K. enable_adaptive_verification gives +4-13% throughput at c32-128 on GB300 but turns off balanced decode and is slower at c1.
+    # Fixed K. enable_adaptive_verification gives +4-13% throughput at c32-128 on GB300 but is slower at c1.
     args:
       - "--speculative-config"
       - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
@@ -115,7 +115,7 @@ presets:
     variants: [default, mxfp8, bf16]
     workload: "Chat / agentic"
     default: true
-    description: "One engine on one 8 x B300 node: attention TP8, routed experts EP8 on DeepGEMM MegaMoE with the BF16 shared expert fused into the same launch, DSpark draft with 8 tokens, an FP8 KV cache on the global-attention and draft layers (sliding-window layers BF16), balanced decode, batch-sharded sampling and the prefill GEMM + collective fusion."
+    description: "One engine on one 8 x B300 node: attention TP8, routed experts EP8 on DeepGEMM MegaMoE with the BF16 shared expert fused into the same launch, DSpark draft with 8 tokens, an FP8 KV cache on the global-attention and draft layers (sliding-window layers BF16), multi-wave trtllm-gen KV splits for mixed-length decode, batch-sharded sampling and the prefill GEMM + collective fusion."
     select:
       frontend: rust
       features: { tool_calling: true, reasoning: true, spec_decoding: true }
@@ -139,19 +139,20 @@ presets:
       - "--max-num-batched-tokens"
       - "8192"
     json_args:
-      --attention-config: { disable_flashinfer_q_quantization: true, use_trtllm_attention: true, flashinfer_balanced_decode: true, flash_attn_balanced_decode: true }
+      --attention-config: { disable_flashinfer_q_quantization: true, use_trtllm_attention: true }
     env: &blackwell_env
       VLLM_USE_RUST_FRONTEND: "1"
       VLLM_ENGINE_READY_TIMEOUT_S: "1800"
       VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS: "2048"
       VLLM_ENABLE_GEMM_RS: "1"
+      FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT: "2"
       PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
     runbook: |
       One aggregated engine on one 8 x B300 node: attention runs TP8 and the routed experts EP8 (32 experts per GPU). Each MoE layer is one DeepGEMM MegaMoE launch: dispatch and combine over its own symmetric memory, the routed ReLU² experts (MXFP4, or MXFP8 for the MXFP8 and BF16 variants), and the BF16 shared expert replicated on every GPU, each expert's output RMS-normalized with its own scale before the sum. The residual stream is token-sharded over the TP ranks, so a MoE layer runs no TP collective. MegaMoE needs the DeepGEMM build that `cmake/external_projects/deepgemm.cmake` pins.
 
       KV cache: FP8 (e4m3, scale 1.0) on the 16 global-attention target layers and the 5 DSpark draft layers; the sliding-window target layers stay BF16. Queries stay BF16 (`disable_flashinfer_q_quantization`; FP8 queries lower DSpark acceptance), and decode runs on trtllm-gen (`use_trtllm_attention`), which FlashInfer does not pick by itself with an FP8 KV cache. Leave `--gpu-memory-utilization` unset: the KV cache takes the memory measured free after warmup.
 
-      Balanced decode (`flashinfer_balanced_decode`): with one long request among short ones, trtllm-gen reads that request's KV on only a few SMs; the flag runs the longest requests in launches of their own; `flash_attn_balanced_decode` does the same for the DSpark draft's FA4 decode by raising its split cap. Batch-sharded sampling: each TP rank verifies and drafts only its own requests instead of all-gathering the FP32 full-vocab logits.
+      Mixed-length decode (`FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT=2`): trtllm-gen splits every request's KV into the same number of parts, sized at graph capture to fill one wave, so in a batch with one long request most SMs idle while a few read it. Mode 2 raises that split count, up to 16, to fill up to 8 waves; it sizes from `max_seq_len`, not the requests' lengths, so a batch of equal lengths runs about 2% slower. Batch-sharded sampling: each TP rank verifies and drafts only its own requests instead of all-gathering the FP32 full-vocab logits.
 
       Prefill GEMM + collective fusion (`VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS=2048`, `VLLM_ENABLE_GEMM_RS=1`): in prefill steps the token-sharded all-gather before attention runs fused into the `wqkv` GEMM from 2048 gathered rows, and the attention `wo` GEMM runs fused with the reduce-scatter from 1024 tokens. Decode and verify batches stay below both thresholds.
   gb300_dep2_tp4:
@@ -161,7 +162,7 @@ presets:
     variants: [default, mxfp8, bf16]
     workload: "Chat / agentic"
     default: true
-    description: "One engine over two 4-GPU GB300 trays: attention TP4 per tray and DP2 across trays, routed experts EP8 on DeepGEMM MegaMoE with the BF16 shared expert fused into the same launch, DSpark draft with 8 tokens, an FP8 KV cache on the global-attention and draft layers (sliding-window layers BF16), balanced decode, batch-sharded sampling and the prefill GEMM + collective fusion."
+    description: "One engine over two 4-GPU GB300 trays: attention TP4 per tray and DP2 across trays, routed experts EP8 on DeepGEMM MegaMoE with the BF16 shared expert fused into the same launch, DSpark draft with 8 tokens, an FP8 KV cache on the global-attention and draft layers (sliding-window layers BF16), multi-wave trtllm-gen KV splits for mixed-length decode, batch-sharded sampling and the prefill GEMM + collective fusion."
     select:
       nodes: 2
       frontend: rust
@@ -188,7 +189,7 @@ presets:
       - "--max-num-batched-tokens"
       - "8192"
     json_args:
-      --attention-config: &blackwell_attention { disable_flashinfer_q_quantization: true, use_trtllm_attention: true, flashinfer_balanced_decode: true }
+      --attention-config: &blackwell_attention { disable_flashinfer_q_quantization: true, use_trtllm_attention: true }
     env: &gb300_env
       <<: *blackwell_env
       NCCL_CUMEM_ENABLE: "1"
