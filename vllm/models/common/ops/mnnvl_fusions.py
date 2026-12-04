@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Workspaces for FlashInfer MNNVL collectives fused into Muse Spark boundaries."""
+"""Workspaces for FlashInfer MNNVL collectives fused into model boundaries."""
 
 import functools
 from collections.abc import Callable
@@ -45,16 +45,16 @@ def _create_on_all_tp_ranks(name: str, create: Callable[[], Any]) -> Any | None:
         except ImportError:
             eligible = False
     if not _all_tp_ranks(eligible):
-        logger.info_once("Muse Spark fused %s is unavailable.", name)
+        logger.info_once("Fused %s is unavailable.", name)
         return None
     try:
         workspace = create()
     except (ImportError, RuntimeError, ValueError) as exc:
-        logger.warning("Muse Spark fused %s failed: %s", name, exc)
+        logger.warning("Fused %s failed: %s", name, exc)
         workspace = None
     if not _all_tp_ranks(workspace is not None):
         return None
-    logger.info_once("Muse Spark fused %s enabled (TP%d).", name, tp_group.world_size)
+    logger.info_once("Fused %s enabled (TP%d).", name, tp_group.world_size)
     return workspace
 
 
@@ -86,7 +86,7 @@ def maybe_create_all_reduce_dual_norm(hidden_size: int, max_tokens: int) -> Any 
     """One-shot all-reduce fused into the attention -> FFN boundary."""
 
     def create() -> Any:
-        from vllm.models.muse_spark.nvidia.ops.all_reduce_dual_norm import (
+        from vllm.models.common.ops.all_reduce_dual_norm import (
             AllReduceDualNorm,
         )
 

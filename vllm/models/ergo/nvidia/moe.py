@@ -49,6 +49,10 @@ from ..configs import ErgoConfig
 from .norm import ErgoNormScale
 from .ops.moe import pack_routes
 
+# Decode-sized batches all-reduce the routed and shared partials together;
+# larger ones skip the packing copy, which then costs more than a launch.
+_JOINT_ALL_REDUCE_MAX_TOKENS = 128
+
 
 def non_expert_linear_quant_config(
     quant_config: QuantizationConfig | None,
@@ -153,6 +157,8 @@ class ErgoMoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             routed_scale_mode=RoutedScaleMode.ROUTER,
             activation="relu2_no_mul",
+            # The routed rows are reduced here, with the shared expert's.
+            reduce_results=False,
             is_sequence_parallel=self.is_sequence_parallel,
             ckpt_names=("up_proj", "down_proj", None),
             router_logits_dtype=torch.float32,
@@ -169,13 +175,15 @@ class ErgoMoE(nn.Module):
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
         self.tp_experts = moe_parallel.tp_size > 1
-        if self.tp_experts:
-            if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
-                raise NotImplementedError(
-                    "Ergo's TP-sharded experts need DP=1 without sequence "
-                    "parallelism; enable expert parallelism instead."
-                )
-            routed_experts.moe_config.skip_final_all_reduce = True
+        if self.tp_experts and (moe_parallel.dp_size > 1 or self.is_sequence_parallel):
+            raise NotImplementedError(
+                "Ergo's TP-sharded experts need DP=1 without sequence "
+                "parallelism; enable expert parallelism instead."
+            )
+        # With EP over replicated tokens the routed output is a partial sum,
+        # all-reduced in `forward` together with the shared expert's.
+        reduces_outputs = routed_experts.moe_config.skip_final_all_reduce
+        self.joint_all_reduce = reduces_outputs and not self.tp_experts
         self._tp_shared: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
@@ -223,7 +231,7 @@ class ErgoMoE(nn.Module):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
-            reduce_results=not self.tp_experts,
+            reduce_results=not reduces_outputs,
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
@@ -309,4 +317,11 @@ class ErgoMoE(nn.Module):
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
         if self.tp_experts:
             shared, self._tp_shared = self._tp_shared, None
+        elif self.joint_all_reduce:
+            if num_tokens <= _JOINT_ALL_REDUCE_MAX_TOKENS:
+                packed = torch.stack((routed, shared))
+                routed, shared = tensor_model_parallel_all_reduce(packed).unbind(0)
+            else:
+                routed = tensor_model_parallel_all_reduce(routed)
+                shared = tensor_model_parallel_all_reduce(shared)
         return routed, shared

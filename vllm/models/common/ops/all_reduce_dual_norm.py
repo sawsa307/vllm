@@ -63,6 +63,8 @@ class DualNormConstants:
     next_gain_center: float
     has_post_weight: bool
     has_router: bool
+    # Norm weights in FP32 instead of BF16.
+    fp32_weights: bool = False
 
 
 class _AllReduceDualNormKernel:
@@ -87,6 +89,7 @@ class _AllReduceDualNormKernel:
         self.warps = threads // WARP_SIZE
         self.constants = constants
         self.enable_pdl = enable_pdl
+        self.load_weight = load_f32x8 if constants.fp32_weights else load_bf16x8_as_f32
 
     @cute.jit
     def __call__(
@@ -151,11 +154,11 @@ class _AllReduceDualNormKernel:
 
         alpha_values = load_f32x8(alpha, column)
         beta_values = load_f32x8(beta, column)
-        next_gamma = load_bf16x8_as_f32(next_weight, column) + Float32(
+        next_gamma = self.load_weight(next_weight, column) + Float32(
             constants.next_gain_center
         )
         if cutlass.const_expr(constants.has_post_weight):
-            post_gamma = load_bf16x8_as_f32(post_weight, column) + Float32(
+            post_gamma = self.load_weight(post_weight, column) + Float32(
                 constants.post_gain_center
             )
         stream_values = load_f32x8(residual, row_element)
@@ -307,7 +310,9 @@ class AllReduceDualNorm(LLColumnGather):
             enable_pdl=self.enable_pdl,
         )
         weight = make_fake_compact_tensor(
-            BFloat16, (self.hidden_size,), assumed_align=16
+            Float32 if constants.fp32_weights else BFloat16,
+            (self.hidden_size,),
+            assumed_align=32 if constants.fp32_weights else 16,
         )
         gate = make_fake_compact_tensor(Float32, (self.hidden_size,), assumed_align=32)
 
@@ -367,6 +372,7 @@ class AllReduceDualNorm(LLColumnGather):
         m = Int32(partial.shape[0])
         stream = current_cu_stream()
         self._publish(partial, m, stream)
+        weight_align = 32 if constants.fp32_weights else 16
         rows_out = to_cute_dynamic(
             residual_output.flatten(), 32, divisibility=self.hidden_size
         )
@@ -375,8 +381,10 @@ class AllReduceDualNorm(LLColumnGather):
             to_cute_dynamic(residual.flatten(), 32, divisibility=self.hidden_size),
             to_cute(alpha, 32),
             to_cute(beta, 32),
-            to_cute(post_weight if post_weight is not None else next_weight, 16),
-            to_cute(next_weight, 16),
+            to_cute(
+                post_weight if post_weight is not None else next_weight, weight_align
+            ),
+            to_cute(next_weight, weight_align),
             rows_out,
             to_cute_dynamic(norm_output.flatten(), 16, divisibility=self.hidden_size),
             (
