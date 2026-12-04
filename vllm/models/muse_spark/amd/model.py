@@ -48,6 +48,9 @@ from vllm.model_executor.models.utils import (
     extract_layer_index,
     sequence_parallel_chunk,
 )
+from vllm.models.common.ops.fused_qk_norm_rope_kv import (
+    supports_fused_kv_insert,
+)
 from vllm.models.muse_spark.common.layers import (
     MulTanhSoftCap,
     MuseSparkNormPreservingResidualConnection,
@@ -60,9 +63,6 @@ from vllm.models.muse_spark.common.layers import (
     norm_then_gated_residual,
 )
 from vllm.models.muse_spark.common.moe import MuseSparkMoEConfig, MuseSparkRouter
-from vllm.models.muse_spark.common.ops.fused_qk_norm_rope_kv import (
-    supports_fused_kv_insert,
-)
 from vllm.models.muse_spark.common.ops.fused_rmsnorm import (
     fused_norm_residual_norm_fwd,
     supports_norm_residual_norm,
